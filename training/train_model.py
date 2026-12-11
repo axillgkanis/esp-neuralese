@@ -1,0 +1,199 @@
+import os
+import numpy as np
+
+SEED = 42
+N_PER_CLASS = 2400
+EPOCHS = 120
+BATCH_SIZE = 128
+LEARNING_RATE = 1e-3
+NOISE_SCALE = 1.0  
+
+INPUTS, HIDDEN, EMBEDDING = 8, 16, 16
+
+CLASS_NAMES = ["ROUGH_TERRAIN", "OBSTACLE", "FLAT_TERRAIN", "STAIRS"]
+CLASSES = len(CLASS_NAMES)
+
+ROBOT_CLASSES = {1: [1, 4], 2: [2, 3]}
+
+CLASS_MEANS = np.array([
+    [0.82, 0.78, 0.65, 0.15, 0.75, 0.80, 0.68, 0.22],
+    [0.20, 0.30, 0.85, 0.88, 0.75, 0.25, 0.82, 0.90],
+    [0.12, 0.10, 0.08, 0.05, 0.12, 0.15, 0.10, 0.08],
+    [0.70, 0.65, 0.90, 0.35, 0.88, 0.68, 0.92, 0.42],
+], dtype=np.float32)
+
+CLASS_STDS = NOISE_SCALE * np.array([
+    [0.10, 0.11, 0.12, 0.07, 0.10, 0.10, 0.11, 0.09],
+    [0.09, 0.11, 0.08, 0.08, 0.10, 0.10, 0.09, 0.08],
+    [0.06, 0.06, 0.06, 0.04, 0.06, 0.06, 0.06, 0.05],
+    [0.10, 0.10, 0.08, 0.10, 0.08, 0.10, 0.08, 0.11],
+], dtype=np.float32)
+
+rng = np.random.default_rng(SEED)
+
+
+def make_dataset():
+    X = np.concatenate([
+        rng.normal(CLASS_MEANS[c], CLASS_STDS[c], (N_PER_CLASS, INPUTS))
+        for c in range(CLASSES)
+    ])
+    y = np.repeat(np.arange(CLASSES), N_PER_CLASS)
+    return np.clip(X, 0.0, 1.0).astype(np.float32), y
+
+
+def split(X, y):
+    parts = [[], [], []]
+    for c in range(CLASSES):
+        idx = rng.permutation(np.where(y == c)[0])
+        a, b = int(0.70 * len(idx)), int(0.85 * len(idx))
+        for part, chunk in zip(parts, (idx[:a], idx[a:b], idx[b:])):
+            part.extend(chunk)
+    return [(X[p], y[p]) for p in parts]
+
+
+def l2_normalize(x):
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+
+def forward(X, p):
+    h = np.tanh(X @ p["W1"] + p["b1"])
+    e = np.tanh(h @ p["W2"] + p["b2"])
+    logits = e @ p["W3"] + p["b3"]
+    logits -= logits.max(axis=1, keepdims=True)
+    probs = np.exp(logits)
+    return h, e, probs / probs.sum(axis=1, keepdims=True)
+
+
+def train(X, y, X_val, y_val):
+    def init(n_in, n_out):
+        return (rng.standard_normal((n_in, n_out)) / np.sqrt(n_in)).astype(np.float32)
+
+    p = {
+        "W1": init(INPUTS, HIDDEN), "b1": np.zeros(HIDDEN, np.float32),
+        "W2": init(HIDDEN, EMBEDDING), "b2": np.zeros(EMBEDDING, np.float32),
+        "W3": init(EMBEDDING, CLASSES), "b3": np.zeros(CLASSES, np.float32),
+    }
+    m = {k: np.zeros_like(v) for k, v in p.items()}
+    v = {k: np.zeros_like(x) for k, x in p.items()}
+    step = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        order = rng.permutation(len(X))
+        for start in range(0, len(X), BATCH_SIZE):
+            idx = order[start:start + BATCH_SIZE]
+            xb, yb = X[idx], y[idx]
+            h, e, probs = forward(xb, p)
+
+            d_logits = probs.copy()
+            d_logits[np.arange(len(yb)), yb] -= 1.0
+            d_logits /= len(yb)
+            d_z2 = (d_logits @ p["W3"].T) * (1.0 - e ** 2)
+            d_z1 = (d_z2 @ p["W2"].T) * (1.0 - h ** 2)
+            grads = {
+                "W3": e.T @ d_logits, "b3": d_logits.sum(0),
+                "W2": h.T @ d_z2,     "b2": d_z2.sum(0),
+                "W1": xb.T @ d_z1,    "b1": d_z1.sum(0),
+            }
+
+            step += 1
+            for k, g in grads.items():
+                m[k] = 0.9 * m[k] + 0.1 * g
+                v[k] = 0.999 * v[k] + 0.001 * g * g
+                m_hat = m[k] / (1 - 0.9 ** step)
+                v_hat = v[k] / (1 - 0.999 ** step)
+                p[k] -= LEARNING_RATE * m_hat / (np.sqrt(v_hat) + 1e-8)
+
+        if epoch % 20 == 0:
+            acc = np.mean(forward(X_val, p)[2].argmax(1) == y_val)
+            print(f"epoch {epoch:3d}  val acc {acc * 100:.2f}%")
+    return p
+
+
+def embed(X, p):
+    return l2_normalize(forward(X, p)[1])
+
+
+def thresholds_for(E_val, y_val, prototypes):
+    sims = E_val @ prototypes.T
+    out = []
+    for c in range(CLASSES):
+        true_p5 = np.percentile(sims[y_val == c, c], 5)
+        false_p99 = np.percentile(sims[y_val != c, c], 99)
+        t = float(np.clip((true_p5 + false_p99) / 2, 0.55, 0.95))
+        out.append(t)
+        print(f"{CLASS_NAMES[c]:14s} true P5={true_p5:.3f} "
+              f"false P99={false_p99:.3f} -> threshold {t:.3f}")
+    return np.array(out, np.float32)
+
+
+def c_array(name, arr, ctype="float"):
+    arr = np.asarray(arr)
+    fmt = (lambda x: f"{int(x)}") if ctype != "float" else (lambda x: f"{float(x):.9g}f")
+    dims = "".join(f"[{d}]" for d in arr.shape)
+    if arr.ndim == 1:
+        body = ", ".join(fmt(x) for x in arr)
+    else:
+        body = "\n  " + ",\n  ".join("{" + ", ".join(fmt(x) for x in row) + "}" for row in arr) + "\n"
+    return f"static const {ctype} {name}{dims} = {{{body}}};\n"
+
+
+def export_header(p, mean, std, prototypes, thresholds, test_x, test_e):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "model_data.h")
+    names = ", ".join(f'"{n}"' for n in CLASS_NAMES)
+    lines = [
+        "#pragma once",
+        "// Pre-trained model. Generated by training/train_model.py (optional to rerun).",
+        "#include <cstdint>\n",
+        f"#define TRIAD_INPUTS     {INPUTS}",
+        f"#define TRIAD_HIDDEN     {HIDDEN}",
+        f"#define TRIAD_EMBEDDING  {EMBEDDING}",
+        f"#define TRIAD_CLASSES    {CLASSES}\n",
+        f"static const char* const CLASS_NAMES[{CLASSES}] = {{{names}}};\n",
+        "// Shared encoder (identical on every robot)",
+        c_array("INPUT_MEAN", mean), c_array("INPUT_STD", std),
+        c_array("W1", p["W1"]), c_array("BIAS1", p["b1"]),
+        c_array("W2", p["W2"]), c_array("BIAS2", p["b2"]),
+        "// Boot self-test: firmware encoder must reproduce this embedding",
+        c_array("SELFTEST_INPUT", test_x), c_array("SELFTEST_EMBEDDING", test_e),
+        "// Synthetic environment (test data generator only)",
+        c_array("SYNTH_MEAN", CLASS_MEANS), c_array("SYNTH_STD", CLASS_STDS),
+        "// Per-robot knowledge: each firmware contains only its own classes",
+    ]
+    for i, (role, owned) in enumerate(ROBOT_CLASSES.items()):
+        idx = [c - 1 for c in owned]
+        lines += [
+            f"#{'if' if i == 0 else 'elif'} ROBOT_ROLE == {role}",
+            c_array("OWN_CLASSES", owned, "std::uint8_t"),
+            c_array("OWN_PROTOTYPES", prototypes[idx]),
+            c_array("OWN_THRESHOLDS", thresholds[idx]).rstrip(),
+        ]
+    lines += ["#else", '#error "Unknown ROBOT_ROLE"', "#endif", ""]
+
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"\nexported {os.path.normpath(path)}")
+
+
+
+if __name__ == "__main__":
+    X, y = make_dataset()
+    (X_tr, y_tr), (X_val, y_val), (X_te, y_te) = split(X, y)
+
+    mean, std = X_tr.mean(0), np.maximum(X_tr.std(0), 1e-6)
+    norm = lambda a: (a - mean) / std
+
+    model = train(norm(X_tr), y_tr, norm(X_val), y_val)
+
+    pred = forward(norm(X_te), model)[2].argmax(1)
+    print(f"\ntest accuracy {np.mean(pred == y_te) * 100:.2f}%")
+    for c, name in enumerate(CLASS_NAMES):
+        print(f"  {name:14s} {np.mean(pred[y_te == c] == c) * 100:.2f}%")
+
+    E_tr = embed(norm(X_tr), model)
+    prototypes = l2_normalize(np.stack([E_tr[y_tr == c].mean(0) for c in range(CLASSES)]))
+    print()
+    thresholds = thresholds_for(embed(norm(X_val), model), y_val, prototypes)
+
+    test_x = X_te[0]
+    test_e = embed(norm(test_x[None]), model)[0]
+    export_header(model, mean, std, prototypes, thresholds, test_x, test_e)
